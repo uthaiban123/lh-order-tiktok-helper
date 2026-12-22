@@ -57,3 +57,48 @@ test("still maps older Thai and English income headers", () => {
   assert.equal(entries[0].totalRevenue, 120);
   assert.equal(entries[0].totalSettlementAmount, 88.5);
 });
+
+test("sums rows when one order's settlement is split on the same day", () => {
+  const buffer = buildIncomeWorkbook(
+    [
+      "หมายเลขคำสั่งซื้อ/การปรับ",
+      "ประเภทธุรกรรม",
+      "เวลาที่ชำระคำสั่งซื้อ",
+      "รายได้ทั้งหมด",
+      "ยอดการชำระเงินทั้งหมด",
+      "ค่าธรรมเนียมทั้งหมด",
+      "ยอดรวมค่าจัดส่งที่ร้านค้าจ่ายจริง",
+    ],
+    [
+      ["100000000000000001", "คำสั่งซื้อ", "2026/12/15", "0", "-40", "-40", "-40"],
+      ["100000000000000001", "คำสั่งซื้อ", "2026/12/15", "138", "105.27", "-32.73", "0"],
+    ]
+  );
+
+  const entries = parseIncomeWorkbook(buffer);
+
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].totalRevenue, 138);
+  assert.equal(entries[0].totalSettlementAmount, 65.27);
+  assert.equal(entries[0].totalFees, -72.73);
+  assert.equal(entries[0].sellerShippingFee, -40);
+});
+
+test("keeps rows apart when the order, settlement date or type differs", () => {
+  const buffer = buildIncomeWorkbook(
+    ["Order ID", "Type", "Settlement Date", "Total Revenue", "Total Settlement Amount"],
+    [
+      ["100000000000000001", "Order", "2026-12-15", "100", "80"],
+      ["100000000000000001", "Order", "2026-12-16", "0", "-5"],
+      ["100000000000000001", "Adjustment", "2026-12-15", "0", "-3"],
+      ["100000000000000002", "Order", "2026-12-15", "50", "40"],
+    ]
+  );
+
+  const entries = parseIncomeWorkbook(buffer);
+
+  assert.deepEqual(
+    entries.map((entry) => entry.totalSettlementAmount),
+    [80, -5, -3, 40]
+  );
+});
