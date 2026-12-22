@@ -150,6 +150,29 @@ function buildIncomeLogicalKey({ orderId, settlementDate, entryType }) {
   return `${orderId}__${settlementDate}__${entryType}`;
 }
 
+// TikTok can split one order's settlement into several rows on the same day
+// (e.g. a shipping row and a product row). Sum them so no amount is dropped.
+function mergeIncomeEntries(entries) {
+  const merged = new Map();
+
+  for (const entry of entries) {
+    const logicalKey = buildIncomeLogicalKey(entry);
+    const current = merged.get(logicalKey);
+    if (!current) {
+      merged.set(logicalKey, { ...entry });
+      continue;
+    }
+
+    for (const [field, value] of Object.entries(entry)) {
+      if (typeof value === "number") {
+        current[field] = Number((current[field] + value).toFixed(2));
+      }
+    }
+  }
+
+  return [...merged.values()];
+}
+
 function buildOrderItemLogicalKey(item) {
   return [
     item.orderId,
@@ -409,7 +432,7 @@ function parseIncomeWorkbook(buffer) {
     };
   });
 
-  return entries;
+  return mergeIncomeEntries(entries);
 }
 
 async function importIncomeWorkbook({ buffer, filename, uploadedBy }) {
