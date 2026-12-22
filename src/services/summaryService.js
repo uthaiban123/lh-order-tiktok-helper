@@ -235,9 +235,29 @@ function summarizeOrderItems(orderItems, productMasters) {
   };
 }
 
+// TikTok sometimes settles only a shipping adjustment days after an order's
+// sale or refund. Those units were already reported on the earlier date.
+async function findFollowUpOrderIds({ settlementDate, incomeByOrderId }) {
+  const zeroRevenueOrderIds = [...incomeByOrderId.values()]
+    .filter((row) => isMoneyMatched(row.totalRevenue))
+    .map((row) => row.orderId);
+
+  if (!settlementDate || zeroRevenueOrderIds.length === 0) {
+    return new Set();
+  }
+
+  return new Set(
+    await IncomeEntry.distinct("orderId", {
+      orderId: { $in: zeroRevenueOrderIds },
+      settlementDate: { $lt: settlementDate },
+    })
+  );
+}
+
 function buildProductSummaries({
   enrichedItems,
   incomeByOrderId,
+  followUpOrderIds,
   missingOrderItemRevenueAmount,
   missingOrderItemAdjustmentAmount,
   missingOrderItemOrdersCount,
@@ -256,6 +276,7 @@ function buildProductSummaries({
 
   for (const [orderId, items] of itemsByOrderId.entries()) {
     const incomeRow = incomeByOrderId.get(orderId);
+    const isFollowUpOrder = followUpOrderIds.has(orderId);
     const revenueAmount = Number(incomeRow?.totalRevenue || 0);
     const settlementAmount = Number(incomeRow?.totalSettlementAmount || 0);
     const subtotalBasis = items.map((item) => Math.max(Number(item.itemSubtotalAfterDiscount || 0), 0));
@@ -277,6 +298,7 @@ function buildProductSummaries({
     items.forEach((item, index) => {
       const allocatedRevenueAmount = allocatedRevenueAmounts[index] || 0;
       const receivedSettlementAmount = allocatedAmounts[index] || 0;
+      const countedQty = isFollowUpOrder ? 0 : Number(item.qty || 0);
 
       if (!skuSummaryMap.has(item.skuKey)) {
         skuSummaryMap.set(item.skuKey, {
@@ -300,8 +322,8 @@ function buildProductSummaries({
 
       const skuSummaryRow = skuSummaryMap.get(item.skuKey);
       skuSummaryRow.ordersSet.add(item.orderId);
-      skuSummaryRow.soldUnitsTikTok += Number(item.qty || 0);
-      skuSummaryRow.equivalentBaseUnits += Number(item.qty || 0) * Number(item.packMultiplier || 1);
+      skuSummaryRow.soldUnitsTikTok += countedQty;
+      skuSummaryRow.equivalentBaseUnits += countedQty * Number(item.packMultiplier || 1);
       skuSummaryRow.rawOrderItemAmount += Number(item.itemSubtotalAfterDiscount || 0);
       skuSummaryRow.allocatedRevenueAmount += allocatedRevenueAmount;
       skuSummaryRow.receivedSettlementAmount += receivedSettlementAmount;
@@ -321,8 +343,8 @@ function buildProductSummaries({
 
       const baseSummaryRow = baseProductSummaryMap.get(item.baseKey);
       baseSummaryRow.ordersSet.add(item.orderId);
-      baseSummaryRow.soldUnitsTikTok += Number(item.qty || 0);
-      baseSummaryRow.equivalentBaseUnits += Number(item.qty || 0) * Number(item.packMultiplier || 1);
+      baseSummaryRow.soldUnitsTikTok += countedQty;
+      baseSummaryRow.equivalentBaseUnits += countedQty * Number(item.packMultiplier || 1);
       baseSummaryRow.rawOrderItemAmount += Number(item.itemSubtotalAfterDiscount || 0);
       baseSummaryRow.allocatedRevenueAmount += allocatedRevenueAmount;
       baseSummaryRow.receivedSettlementAmount += receivedSettlementAmount;
@@ -668,12 +690,18 @@ async function buildSummary({ settlementDate, month }) {
     0
   );
 
+  const followUpOrderIds = await findFollowUpOrderIds({
+    settlementDate,
+    incomeByOrderId,
+  });
+
   const {
     skuSummary,
     baseProductSummary,
   } = buildProductSummaries({
     enrichedItems,
     incomeByOrderId,
+    followUpOrderIds,
     missingOrderItemRevenueAmount,
     missingOrderItemAdjustmentAmount,
     missingOrderItemOrdersCount: missingOrderItemDetails.length,
@@ -683,6 +711,15 @@ async function buildSummary({ settlementDate, month }) {
     incomeByOrderId,
     orderHeaderByOrderId,
   });
+
+  const followUpRows = revenueMismatchDetails.zeroRevenueRows.filter((row) =>
+    followUpOrderIds.has(row.orderId)
+  );
+  const cancelledOrRefundedRows = revenueMismatchDetails.zeroRevenueRows.filter(
+    (row) => !followUpOrderIds.has(row.orderId)
+  );
+  const sumRows = (rows, key) =>
+    roundMoney(rows.reduce((sum, row) => sum + Number(row[key] || 0), 0));
 
   const skuRevenueTotals = buildSummaryTotals(skuSummary);
   const baseRevenueTotals = buildSummaryTotals(baseProductSummary);
@@ -783,14 +820,27 @@ async function buildSummary({ settlementDate, month }) {
       },
     },
     warnings: [
-      ...(revenueMismatchDetails.zeroRevenueCount
+      ...(followUpRows.length
+        ? [
+            {
+              type: "follow_up_settlement_orders",
+              title: "รายการปรับค่าจัดส่งย้อนหลัง",
+              message: `พบ ${followUpRows.length} ออเดอร์ที่อยู่ในรายงานของวันก่อนหน้าแล้ว วันนี้มีเพียงรายการปรับยอดตามมา รวม ${sumRows(
+                followUpRows,
+                "totalSettlementAmount"
+              )} บาท ระบบรวมเงินไว้ในยอดรับจริงแล้ว และไม่นับจำนวนขายซ้ำ`,
+            },
+          ]
+        : []),
+      ...(cancelledOrRefundedRows.length
         ? [
             {
               type: "zero_income_revenue_orders",
               title: "ออเดอร์ที่ไม่มียอดรายได้รับรู้",
-              message: `พบ ${revenueMismatchDetails.zeroRevenueCount} ออเดอร์ที่ไฟล์ Order ยังมีรายการสินค้า แต่ไฟล์ Income ไม่มียอดรายได้รับรู้ ซึ่งมักเกิดจากคืนเงินเต็มออเดอร์ ยอดจากไฟล์ Order ที่ได้รับผลกระทบ ${roundMoney(
-                revenueMismatchDetails.zeroRevenueTotalRawOrderItemAmount
-              )} บาท`,
+              message: `พบ ${cancelledOrRefundedRows.length} ออเดอร์ที่ไฟล์ Order ยังมีรายการสินค้า แต่ไฟล์ Income ไม่มียอดรายได้รับรู้ ซึ่งมักเกิดจากการยกเลิกหรือคืนเงินเต็มออเดอร์ ยอดจากไฟล์ Order ที่ได้รับผลกระทบ ${sumRows(
+                cancelledOrRefundedRows,
+                "rawOrderItemAmount"
+              )} บาท จำนวนขายของออเดอร์เหล่านี้ยังรวมอยู่ในรายงาน`,
             },
           ]
         : []),
